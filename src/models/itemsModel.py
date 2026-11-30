@@ -36,6 +36,21 @@ class itemsModel():
         except Exception:
             images_by_item = {}
 
+        try:
+            clas_rows = db.execute(text("""
+                SELECT id_item, id_clasification
+                FROM item_clasifications
+                ORDER BY id_item, id_clasification ASC
+            """)).fetchall()
+            clas_by_item = {}
+            for cr in clas_rows:
+                cid = cr[0]
+                if cid not in clas_by_item:
+                    clas_by_item[cid] = []
+                clas_by_item[cid].append(int(cr[1]))
+        except Exception:
+            clas_by_item = {}
+
         items_list = []
         for row in rows:
             item = items(
@@ -50,6 +65,15 @@ class itemsModel():
             item_dict["images"] = item_imgs
             if item_imgs:
                 item_dict["image"] = item_imgs[0]
+
+            extra_clas = clas_by_item.get(item.id_item, [])
+            merged_clas = []
+            if item.clasification is not None:
+                merged_clas.append(int(item.clasification))
+            for c_id in extra_clas:
+                if c_id not in merged_clas:
+                    merged_clas.append(c_id)
+            item_dict["clasifications"] = merged_clas
             items_list.append(item_dict)
 
         return items_list
@@ -81,25 +105,42 @@ class itemsModel():
             cat_int = int(category)
             clas_int = int(clasification)
 
-            # En la BD: category = Género (1: Hombre, 2: Mujer)
-            #           clasification = Prenda (1: Camisetas, 2: Sudadera, 3: Croptop, 4: Sueter, etc.)
+            # En la BD: category = Sección (0: Ambos/Unisex, 1: Hombre, 2: Mujer, 3: Niños)
+            #           clasification = Categoría (1: Camisetas, 2: Sudadera, 3: Croptop, 4: Sueter, 7: Accesorios...)
             # Si cat_int > 2 y clas_int <= 2, vinieron invertidos (prenda primero, género después)
             if cat_int > 2 and clas_int <= 2:
                 p_cat, p_clas = clas_int, cat_int
             else:
                 p_cat, p_clas = cat_int, clas_int
 
-            rows = db.execute(
-                text(f"SELECT * FROM sp_get_items_by_category(:category, :clasification) WHERE {cls.EXCLUDE_CUSTOM_CONDITION}"),
-                {"category": p_cat, "clasification": p_clas}
-            ).fetchall()
+            def run_query(c_val, cl_val):
+                # Los artículos con category = 0 (Ambos / Unisex) aparecen tanto en Hombre (1) como en Mujer (2)
+                if c_val in (1, 2):
+                    cat_cond = "(i.category = :category OR i.category = 0)"
+                else:
+                    cat_cond = "i.category = :category"
+
+                sql = f"""
+                    SELECT i.id_item, i.name, i.description, i.image, i.price, i.clasification, i.category, i.status_item
+                    FROM items i
+                    WHERE {cat_cond}
+                      AND (
+                        i.clasification = :clasification
+                        OR EXISTS (
+                            SELECT 1 FROM item_clasifications ic
+                            WHERE ic.id_item = i.id_item AND ic.id_clasification = :clasification
+                        )
+                      )
+                      AND {cls.EXCLUDE_CUSTOM_ALIAS_CONDITION}
+                    ORDER BY i.id_item DESC
+                """
+                return db.execute(text(sql), {"category": c_val, "clasification": cl_val}).fetchall()
+
+            rows = run_query(p_cat, p_clas)
 
             # Si no devolvió nada y los parámetros son distintos, intentar en orden alterno
             if not rows and p_cat != p_clas:
-                alt_rows = db.execute(
-                    text(f"SELECT * FROM sp_get_items_by_category(:category, :clasification) WHERE {cls.EXCLUDE_CUSTOM_CONDITION}"),
-                    {"category": p_clas, "clasification": p_cat}
-                ).fetchall()
+                alt_rows = run_query(p_clas, p_cat)
                 if alt_rows:
                     rows = alt_rows
 
@@ -110,9 +151,14 @@ class itemsModel():
     @classmethod
     def get_items_by_category_only(cls, category):
         try:
+            cat_int = int(category)
+            if cat_int in (1, 2):
+                cat_cond = "(category = :category OR category = 0)"
+            else:
+                cat_cond = "category = :category"
             rows = db.execute(
-                text(f"SELECT id_item, name, description, image, price, clasification, category, status_item FROM items WHERE category = :category AND {cls.EXCLUDE_CUSTOM_CONDITION} ORDER BY id_item DESC"),
-                {"category": int(category)}
+                text(f"SELECT id_item, name, description, image, price, clasification, category, status_item FROM items WHERE {cat_cond} AND {cls.EXCLUDE_CUSTOM_CONDITION} ORDER BY id_item DESC"),
+                {"category": cat_int}
             ).fetchall()
             return cls._build_items_response(rows)
         except Exception as ex:
@@ -121,16 +167,44 @@ class itemsModel():
     @classmethod
     def get_items_by_clasification_only(cls, clasification):
         try:
+            clas_int = int(clasification)
             rows = db.execute(
-                text(f"SELECT id_item, name, description, image, price, clasification, category, status_item FROM items WHERE clasification = :clasification AND {cls.EXCLUDE_CUSTOM_CONDITION} ORDER BY id_item DESC"),
-                {"clasification": int(clasification)}
+                text(f"""
+                    SELECT i.id_item, i.name, i.description, i.image, i.price, i.clasification, i.category, i.status_item
+                    FROM items i
+                    WHERE (
+                        i.clasification = :clasification
+                        OR EXISTS (
+                            SELECT 1 FROM item_clasifications ic
+                            WHERE ic.id_item = i.id_item AND ic.id_clasification = :clasification
+                        )
+                    )
+                      AND {cls.EXCLUDE_CUSTOM_ALIAS_CONDITION}
+                    ORDER BY i.id_item DESC
+                """),
+                {"clasification": clas_int}
             ).fetchall()
             return cls._build_items_response(rows)
         except Exception as ex:
             raise Exception(ex)
 
     @classmethod
-    def add_item(cls, item, images=None):
+    def _normalize_clasifications(cls, primary_clasification, clasifications):
+        result = []
+        if isinstance(clasifications, list):
+            for c in clasifications:
+                try:
+                    cid = int(c)
+                    if cid not in result:
+                        result.append(cid)
+                except (TypeError, ValueError):
+                    continue
+        if not result and primary_clasification is not None:
+            result.append(int(primary_clasification))
+        return result
+
+    @classmethod
+    def add_item(cls, item, images=None, clasifications=None):
         try:
             clean_images = []
             if images and isinstance(images, list):
@@ -138,6 +212,8 @@ class itemsModel():
 
             # La primera imagen es la imagen principal
             primary_image = clean_images[0] if clean_images else item.image
+            clean_clasifications = cls._normalize_clasifications(item.clasification, clasifications)
+            primary_clas = clean_clasifications[0] if clean_clasifications else int(item.clasification)
 
             db.execute(
                 text("CALL sp_add_item(:name, :description, :image, :price, :clasification, :category)"),
@@ -146,13 +222,25 @@ class itemsModel():
                     "description":   item.description,
                     "image":         primary_image,
                     "price":         item.price,
-                    "clasification": item.clasification,
+                    "clasification": primary_clas,
                     "category":      item.category,
                 }
             )
 
             # Obtener el id_item recién insertado
             new_id = db.execute(text("SELECT max(id_item) FROM items")).scalar()
+
+            # Insertar categorías múltiples en item_clasifications
+            if new_id:
+                for c_id in clean_clasifications:
+                    db.execute(
+                        text("""
+                            INSERT INTO item_clasifications (id_item, id_clasification)
+                            VALUES (:id_item, :id_clasification)
+                            ON CONFLICT DO NOTHING
+                        """),
+                        {"id_item": new_id, "id_clasification": c_id}
+                    )
 
             # Insertar en item_images (máximo 5)
             if new_id:
@@ -180,7 +268,7 @@ class itemsModel():
             raise Exception(ex)
 
     @classmethod
-    def update_item(cls, item, images=None):
+    def update_item(cls, item, images=None, clasifications=None):
         try:
             clean_images = []
             if images and isinstance(images, list):
@@ -188,6 +276,8 @@ class itemsModel():
 
             # La primera imagen es la imagen principal
             primary_image = clean_images[0] if clean_images else item.image
+            clean_clasifications = cls._normalize_clasifications(item.clasification, clasifications)
+            primary_clas = clean_clasifications[0] if clean_clasifications else int(item.clasification)
 
             db.execute(
                 text("CALL sp_update_item(:id_item, :name, :description, :image, :price, :clasification, :category)"),
@@ -197,10 +287,23 @@ class itemsModel():
                     "description":   item.description,
                     "image":         primary_image,
                     "price":         item.price,
-                    "clasification": item.clasification,
+                    "clasification": primary_clas,
                     "category":      item.category,
                 }
             )
+
+            # Sincronizar múltiples categorías en item_clasifications
+            if clean_clasifications:
+                db.execute(text("DELETE FROM item_clasifications WHERE id_item = :id"), {"id": item.id_item})
+                for c_id in clean_clasifications:
+                    db.execute(
+                        text("""
+                            INSERT INTO item_clasifications (id_item, id_clasification)
+                            VALUES (:id_item, :id_clasification)
+                            ON CONFLICT DO NOTHING
+                        """),
+                        {"id_item": item.id_item, "id_clasification": c_id}
+                    )
 
             # Actualizar tabla item_images si se enviaron imágenes
             if clean_images or images is not None:
@@ -248,10 +351,11 @@ class itemsModel():
                 SELECT 
                     c.id_clasification,
                     c.name,
-                    COUNT(i.id_item) AS items_count
+                    COUNT(DISTINCT i.id_item) AS items_count
                 FROM clasification c
+                LEFT JOIN item_clasifications ic ON ic.id_clasification = c.id_clasification
                 LEFT JOIN items i
-                    ON i.clasification = c.id_clasification
+                    ON (i.id_item = ic.id_item OR i.clasification = c.id_clasification)
                    AND {cls.EXCLUDE_CUSTOM_ALIAS_CONDITION}
                 GROUP BY c.id_clasification, c.name
                 ORDER BY c.id_clasification ASC
@@ -306,7 +410,15 @@ class itemsModel():
 
             if row:
                 count = db.execute(
-                    text(f"SELECT COUNT(*) FROM items WHERE clasification = :id AND {cls.EXCLUDE_CUSTOM_CONDITION}"),
+                    text(f"""
+                        SELECT COUNT(DISTINCT i.id_item)
+                        FROM items i
+                        WHERE (
+                            i.clasification = :id
+                            OR EXISTS (SELECT 1 FROM item_clasifications ic WHERE ic.id_item = i.id_item AND ic.id_clasification = :id)
+                        )
+                          AND {cls.EXCLUDE_CUSTOM_ALIAS_CONDITION}
+                    """),
                     {"id": int(id_clasification)}
                 ).scalar() or 0
                 return {
@@ -322,9 +434,15 @@ class itemsModel():
     @classmethod
     def delete_category(cls, id_clasification):
         try:
-            # Validar si tiene artículos asociados para no romper integridad referencial
+            # Validar si tiene artículos asociados (en columna principal o tabla muchos-a-muchos)
             count = db.execute(
-                text("SELECT COUNT(*) FROM items WHERE clasification = :id"),
+                text("""
+                    SELECT COUNT(DISTINCT id_item) FROM (
+                        SELECT id_item FROM items WHERE clasification = :id
+                        UNION
+                        SELECT id_item FROM item_clasifications WHERE id_clasification = :id
+                    ) AS assoc
+                """),
                 {"id": int(id_clasification)}
             ).scalar() or 0
 

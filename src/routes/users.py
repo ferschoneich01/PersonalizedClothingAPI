@@ -148,7 +148,13 @@ def add_user():
 @main.route('/update/<int:id>', methods=['PUT'])
 def update_user(id):
     try:
-        password    = request.json['password']
+        raw_password = request.json['password']
+        if isinstance(raw_password, str) and raw_password and not (
+            raw_password.startswith('scrypt:') or raw_password.startswith('pbkdf2:')
+        ):
+            password = generate_password_hash(raw_password)
+        else:
+            password = raw_password
         role        = int(request.json['role'])
         email       = request.json['email']
         status_user = request.json['status_user']
@@ -212,5 +218,33 @@ def delete_user_address(username, id_address_person):
     try:
         result = usersModel.delete_user_address(username, id_address_person)
         return jsonify(result), 200
+    except Exception as ex:
+        return jsonify({'message': str(ex)}), 500
+
+
+@main.route('/<username>/profile', methods=['GET'])
+def get_user_profile(username):
+    try:
+        profile = usersModel.get_user_profile(username)
+        if not profile:
+            return jsonify({'message': 'Usuario no encontrado'}), 404
+        return jsonify(profile), 200
+    except Exception as ex:
+        return jsonify({'message': str(ex)}), 500
+
+
+@main.route('/<username>/profile', methods=['PUT'])
+def update_user_profile(username):
+    try:
+        payload = request.get_json(silent=True) or {}
+        result = usersModel.update_user_profile(username, payload)
+        return jsonify({
+            'message': 'Perfil y preferencias actualizados correctamente.',
+            **result
+        }), 200
+    except LookupError as le:
+        return jsonify({'message': str(le)}), 404
+    except ValueError as ve:
+        return jsonify({'message': str(ve)}), 400
     except Exception as ex:
         return jsonify({'message': str(ex)}), 500

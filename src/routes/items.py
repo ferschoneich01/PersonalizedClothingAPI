@@ -59,9 +59,16 @@ def add_item():
         name          = request.json["name"]
         description   = request.json["description"]
         price         = float(request.json["price"])
-        clasification = int(request.json["clasification"])
         category      = int(request.json["category"])
         status_item   = int(request.json.get("status_item", 1))
+
+        raw_clasifications = request.json.get("clasifications")
+        if isinstance(raw_clasifications, list) and len(raw_clasifications) > 0:
+            clasifications = [int(c) for c in raw_clasifications]
+            clasification = clasifications[0]
+        else:
+            clasification = int(request.json["clasification"])
+            clasifications = [clasification]
 
         # Soporte para múltiples imágenes (hasta 5)
         raw_images = request.json.get("images", [])
@@ -77,7 +84,7 @@ def add_item():
             status_item=status_item
         )
 
-        affected_rows = itemsModel.add_item(item, images=images_list)
+        affected_rows = itemsModel.add_item(item, images=images_list, clasifications=clasifications)
 
         if affected_rows == 1:
             return jsonify({"message": "Artículo registrado exitosamente!"}), 201
@@ -91,12 +98,19 @@ def add_item():
 @main.route('/update/<int:item>', methods=['PUT'])
 def update_item(item):
     try:
-        id_item       = int(request.json["id_item"])
+        id_item       = int(request.json.get("id_item", item))
         name          = request.json["name"]
         description   = request.json["description"]
         price         = float(request.json["price"])
-        clasification = int(request.json["clasification"])
         category      = int(request.json["category"])
+
+        raw_clasifications = request.json.get("clasifications")
+        if isinstance(raw_clasifications, list) and len(raw_clasifications) > 0:
+            clasifications = [int(c) for c in raw_clasifications]
+            clasification = clasifications[0]
+        else:
+            clasification = int(request.json["clasification"])
+            clasifications = [clasification]
 
         # Soporte para múltiples imágenes (hasta 5)
         raw_images = request.json.get("images", [])
@@ -112,7 +126,7 @@ def update_item(item):
             status_item=1
         )
 
-        affected_rows = itemsModel.update_item(item_obj, images=images_list)
+        affected_rows = itemsModel.update_item(item_obj, images=images_list, clasifications=clasifications)
 
         if affected_rows == 1:
             return jsonify({"id_item": item_obj.id_item})
